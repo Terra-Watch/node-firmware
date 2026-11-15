@@ -48,6 +48,9 @@ namespace terrawatch
     bool App::begin()
     {
         forwardingService_.setDtnService(&dtnService_);
+#ifdef TW_TX_LED_PIN
+        pinMode(TW_TX_LED_PIN, OUTPUT); digitalWrite(TW_TX_LED_PIN, LOW);
+#endif
         logger_.begin();
         LOG_INFO(logger_, "================================");
         LOG_INFO(logger_, version::kFirmwareName);
@@ -92,17 +95,32 @@ namespace terrawatch
     {
 #ifdef TW_LED_PIN
         neopixelWrite(TW_LED_PIN, red, green, blue);
+#ifdef TW_LED_PIN2
+        neopixelWrite(TW_LED_PIN2, red, green, blue);   // some boards (v1.1) wire the RGB LED to a different pin: drive both
+#endif
         ledOffMs_ = millis() + durationMs; if (ledOffMs_ == 0U) ledOffMs_ = 1U;
 #else
         (void)red; (void)green; (void)blue; (void)durationMs;
 #endif
     }
 
+#ifdef TW_TX_LED_PIN
+    // Plain GPIO LED (relay board): lights for a moment on every packet this board transmits.
+    static std::uint32_t txLedOffMs = 0U;
+#endif
+
     void App::update()
     {
         if (!initialized_) return;
+#ifdef TW_TX_LED_PIN
+        if (txLedOffMs != 0U && static_cast<std::int32_t>(millis() - txLedOffMs) >= 0) { digitalWrite(TW_TX_LED_PIN, LOW); txLedOffMs = 0U; }
+#endif
 #ifdef TW_LED_PIN
-        if (ledOffMs_ != 0U && static_cast<std::int32_t>(millis() - ledOffMs_) >= 0) { neopixelWrite(TW_LED_PIN, 0, 0, 0); ledOffMs_ = 0U; }
+        if (ledOffMs_ != 0U && static_cast<std::int32_t>(millis() - ledOffMs_) >= 0) { neopixelWrite(TW_LED_PIN, 0, 0, 0);
+#ifdef TW_LED_PIN2
+            neopixelWrite(TW_LED_PIN2, 0, 0, 0);
+#endif
+            ledOffMs_ = 0U; }
 #endif
         processIncoming_();
         processTestCommands_();
@@ -234,9 +252,9 @@ namespace terrawatch
         if (sentPacket.type == protocol::PacketType::Data && sentPacket.sourceId == node_.id() && sentPacket.payloadSize > 0U)
         {
             const std::uint8_t kind = sentPacket.payload[0];
-            if (kind == 0x53U) flashLed_(0, 0, 40, 300);                                                     // 'S' air-quality reading
-            else if (kind == 0x41U) { const std::uint8_t k = sentPacket.payloadSize > 2U ? sentPacket.payload[2] : 0U; if (k == 2U) flashLed_(40, 0, 40, 1500); else if (k == 3U) flashLed_(60, 25, 0, 1500); else flashLed_(60, 0, 0, 1500); } // 'A' alert: magenta blast, orange fire, red chainsaw
-            else if (kind == 0x50U) flashLed_(25, 25, 25, 300);                                              // 'P' position
+            if (kind == 0x53U) flashLed_(0, 0, 120, 600);                                                    // 'S' telemetry: blue
+            else if (kind == 0x41U) { const std::uint8_t k = sentPacket.payloadSize > 2U ? sentPacket.payload[2] : 0U; if (k == 2U) flashLed_(120, 0, 120, 2000); else if (k == 3U) flashLed_(150, 60, 0, 2000); else flashLed_(150, 0, 0, 2000); } // 'A' acoustic alert: magenta blast, orange fire, red chainsaw
+            else if (kind == 0x50U) flashLed_(60, 60, 60, 600);                                              // 'P' position: white
         }
         // Only alerts are kept for an end-to-end resend. A periodic reading is replaced by the next one, and resending those loads the channel enough
         // to lose more than it saves (simulations/multihop).
@@ -373,6 +391,40 @@ namespace terrawatch
                      static_cast<unsigned>(event.packet.payloadSize),
                      event.rssi, static_cast<double>(event.snr));
             LOG_INFO(logger_, msg);
+#ifdef TW_TX_LED_PIN
+            if (event.type == event::Type::PacketSent) { digitalWrite(TW_TX_LED_PIN, HIGH); txLedOffMs = millis() + 80U; if (txLedOffMs == 0U) txLedOffMs = 1U; }
+#endif
+            // Decode the data this board is forwarding for another node, so a relay's monitor shows what is inside the packets it relays (the node itself
+            // already prints its own readings). Each (source, sequence) is printed once: a relay retries a forwarded packet up to 4 times.
+            if (event.packet.type == protocol::PacketType::Data && event.packet.sourceId != node_.id() && event.packet.payloadSize >= 4U)
+            {
+                static std::uint8_t lastSource = 0U; static std::uint16_t lastSequence = 0xFFFFU;
+                const std::uint8_t *p = event.packet.payload.data();
+                if (!(lastSource == event.packet.sourceId && lastSequence == event.packet.sequenceNumber))
+                {
+                    if (p[0] == 0x53U && p[1] == 1U && event.packet.payloadSize >= 15U)
+                    {
+                        // Telemetry v1, little-endian: flags[2], pm25[3..4], pm10[5..6], temp centi-C[9..10], humidity centi-%[11..12]; 0xFFFF = no sensor.
+                        const std::uint16_t pm25 = static_cast<std::uint16_t>(p[3] | (p[4] << 8)), pm10 = static_cast<std::uint16_t>(p[5] | (p[6] << 8));
+                        const std::uint16_t t = static_cast<std::uint16_t>(p[9] | (p[10] << 8)), h = static_cast<std::uint16_t>(p[11] | (p[12] << 8));
+                        char pm[40] = "pm=n/a";
+                        if (pm25 != 0xFFFFU && pm10 != 0xFFFFU) snprintf(pm, sizeof(pm), "pm2.5=%u pm10=%u", pm25, pm10);
+                        if (t != 0xFFFFU && h != 0xFFFFU)
+                            snprintf(msg, sizeof(msg), "[TELEMETRY] node=0x%02X seq=%u temperature=%.2f C humidity=%.2f %% %s", event.packet.sourceId,
+                                     event.packet.sequenceNumber, static_cast<double>(static_cast<std::int16_t>(t)) / 100.0, static_cast<double>(h) / 100.0, pm);
+                        else snprintf(msg, sizeof(msg), "[TELEMETRY] node=0x%02X seq=%u no temperature/humidity %s", event.packet.sourceId, event.packet.sequenceNumber, pm);
+                        LOG_INFO(logger_, msg);
+                    }
+                    else if (p[0] == 0x41U && p[1] == 1U)
+                    {
+                        // Acoustic alert v1: kind (1 chainsaw, 2 blast, 3 fire), confidence in percent.
+                        const char *kind = p[2] == 1U ? "CHAINSAW" : p[2] == 2U ? "BLAST" : p[2] == 3U ? "FIRE" : "UNKNOWN";
+                        snprintf(msg, sizeof(msg), "[ACOUSTIC ALERT] node=0x%02X seq=%u kind=%s confidence=%u%%", event.packet.sourceId, event.packet.sequenceNumber, kind, p[3]);
+                        LOG_INFO(logger_, msg);
+                    }
+                    lastSource = event.packet.sourceId; lastSequence = event.packet.sequenceNumber;
+                }
+            }
             break;
         }
         case event::Type::AcknowledgementReceived:
