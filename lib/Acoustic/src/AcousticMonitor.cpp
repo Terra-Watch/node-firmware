@@ -38,12 +38,19 @@ namespace terrawatch::acoustic
         AcousticClassifier g_classifier;
         AlertLogic g_alertLogic(ACOUSTIC_THRESHOLD_CHAINSAW, ACOUSTIC_THRESHOLD_BLAST, ACOUSTIC_THRESHOLD_FIRE);
         const char *const kClassNames[6] = {"chainsaw", "blast", "fire", "wood", "wind", "background"};
+        portMUX_TYPE g_sumMux = portMUX_INITIALIZER_UNLOCKED;
+        float g_sumProb[6] = {};
+        std::uint32_t g_sumWindows = 0;
 
         void onClassified(const ClassifierResult &r)
         {
             int top = 0; for (int i = 1; i < 6; ++i) if (r.probs[i] > r.probs[top]) top = i;
             Serial.printf("[ACOUSTIC CLASS] %s %.0f%% (chainsaw %.2f blast %.2f fire %.2f wood %.2f wind %.2f background %.2f) front end %.0f ms, model %.0f ms\n", kClassNames[top], static_cast<double>(r.probs[top] * 100.0f),
                           static_cast<double>(r.probs[0]), static_cast<double>(r.probs[1]), static_cast<double>(r.probs[2]), static_cast<double>(r.probs[3]), static_cast<double>(r.probs[4]), static_cast<double>(r.probs[5]), static_cast<double>(r.frontendMs), static_cast<double>(r.modelMs));
+            portENTER_CRITICAL(&g_sumMux);
+            for (int i = 0; i < 6; ++i) g_sumProb[i] += r.probs[i];
+            ++g_sumWindows;
+            portEXIT_CRITICAL(&g_sumMux);
             const Alert a = g_alertLogic.update(r.probs, millis());
             if (a.kind == AlertKind::None) return;
             Serial.printf("[ACOUSTIC ALERT] %s %u%%\n", a.kind == AlertKind::Chainsaw ? "chainsaw" : a.kind == AlertKind::Fire ? "fire" : "blast", static_cast<unsigned>(a.confidencePercent));
@@ -186,4 +193,22 @@ namespace terrawatch::acoustic
 
     std::uint32_t AcousticMonitor::eventCount() const { return g_events; }
     void AcousticMonitor::setAlertSink(AlertSink sink) { g_alertSink = sink; }
+
+#ifdef TW_ACOUSTIC_MODEL
+    bool AcousticMonitor::takeSummary(Summary &out)
+    {
+        float sum[6]; std::uint32_t n;
+        portENTER_CRITICAL(&g_sumMux);
+        for (int i = 0; i < 6; ++i) { sum[i] = g_sumProb[i]; g_sumProb[i] = 0.0f; }
+        n = g_sumWindows; g_sumWindows = 0;
+        portEXIT_CRITICAL(&g_sumMux);
+        if (n == 0) return false;
+        int top = 0; for (int i = 1; i < 6; ++i) if (sum[i] > sum[top]) top = i;
+        const int pct = static_cast<int>(sum[top] / static_cast<float>(n) * 100.0f + 0.5f);
+        out.topClass = static_cast<std::uint8_t>(top);
+        out.confidencePercent = static_cast<std::uint8_t>(pct > 100 ? 100 : pct);
+        out.windows = static_cast<std::uint8_t>(n > 255U ? 255U : n);
+        return true;
+    }
+#endif
 } // namespace terrawatch::acoustic

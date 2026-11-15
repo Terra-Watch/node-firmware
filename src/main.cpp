@@ -33,6 +33,9 @@
 #define TW_ACOUSTIC 1 // 0 = leave out the INMP441 + MAX4466 sound module
 #endif
 
+#ifndef TW_SOUND_SUMMARY_MS
+#define TW_SOUND_SUMMARY_MS 600000U // one sound summary packet per 10 minutes
+#endif
 #if TW_ACOUSTIC && defined(TW_ACOUSTIC_MODEL)
 namespace
 {
@@ -117,6 +120,23 @@ void loop()
             Serial.printf("[ACOUSTIC ALERT TX] kind=%u confidence=%u%%\n", static_cast<unsigned>(g_alert.kind), static_cast<unsigned>(g_alert.confidencePercent));
         else
             Serial.println("[ACOUSTIC ALERT] could not queue the alert packet");
+    }
+    // Sound summary payload v1: 'B', version 1, top class (0 chainsaw, 1 blast, 2 fire, 3 wood, 4 wind, 5 background), its mean probability in percent,
+    // number of windows classified. Every TW_SOUND_SUMMARY_MS (default 10 min), only when at least one window was classified. Never an alert.
+    static std::uint32_t lastSummaryMs = 0;
+    if (millis() - lastSummaryMs >= TW_SOUND_SUMMARY_MS)
+    {
+        lastSummaryMs = millis();
+        terrawatch::acoustic::AcousticMonitor::Summary sm;
+        if (terrawatch::acoustic::AcousticMonitor::takeSummary(sm))
+        {
+            const std::uint8_t payload[5] = {0x42U, 1U, sm.topClass, sm.confidencePercent, sm.windows};
+            terrawatch::protocol::Packet packet;
+            if (firmware().packetFactory.createData(0xFEU, payload, sizeof(payload), packet) && firmware().packetQueue.enqueue(packet))
+                Serial.printf("[SOUND SUMMARY TX] class=%u confidence=%u%% windows=%u\n", sm.topClass, sm.confidencePercent, sm.windows);
+            else
+                Serial.println("[SOUND SUMMARY] could not queue the packet");
+        }
     }
 #endif
 }
